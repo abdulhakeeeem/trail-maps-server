@@ -68,6 +68,31 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(400, self.send(ANNA, points=[[now - 3 * 24 * 3600 * 1000, 24.0, 46.0, None, None, None]])[0])
         self.assertEqual(404, self.call("POST", f"/live/short/{ANNA}", {"name": "x", "points": []})[0])
 
+    def test_nan_infinity_and_booleans_are_refused(self):
+        now = live.now_ms()
+        self.assertEqual(400, self.send(ANNA, points=[[now, 24.0, 46.0, float("nan"), 0, 0]])[0])
+        self.assertEqual(400, self.send(ANNA, points=[[now, 24.0, 46.0, None, float("inf"), None]])[0])
+        self.assertEqual(400, self.send(ANNA, points=[[now, True, 46.0, None, None, None]])[0])
+
+    def test_control_and_direction_characters_are_removed_from_names(self):
+        self.assertEqual(200, self.send(ANNA, name="An" + chr(0x202E) + "na" + chr(10))[0])
+        _, body, _ = self.call("GET", f"/live/{ROOM}/data?after=0")
+        self.assertEqual("Anna", body["members"][0]["name"])
+        self.assertEqual(400, self.send(BADR, name=chr(0x202E) + chr(10))[0])
+
+    def test_bad_content_length_is_a_400(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        conn.putrequest("POST", f"/live/{ROOM}/{ANNA}")
+        conn.putheader("Content-Length", "abc")
+        conn.endheaders()
+        self.assertEqual(400, conn.getresponse().status)
+        conn.close()
+
+    def test_phones_that_stopped_sharing_free_their_seat(self):
+        for i in range(live.MAX_MEMBERS):
+            self.send(f"{i:022d}", ended=(i == 0))
+        self.assertEqual(200, self.send("z" * 22)[0])
+
     def test_a_group_holds_at_most_twenty_phones(self):
         for i in range(live.MAX_MEMBERS):
             self.assertEqual(200, self.send(f"{i:022d}")[0])
