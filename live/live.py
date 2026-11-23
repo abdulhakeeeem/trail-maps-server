@@ -13,6 +13,7 @@ Standard library only.
 """
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -68,7 +69,7 @@ class Store:
             self._cleanup(now)
             known = self.db.execute("select 1 from members where room=? and member=?", (room, member)).fetchone()
             if not known:
-                count = self.db.execute("select count(*) from members where room=?", (room,)).fetchone()[0]
+                count = self.db.execute("select count(*) from members where room=? and ended=0", (room,)).fetchone()[0]
                 if count >= MAX_MEMBERS:
                     return "group is full"
             self.db.execute(
@@ -123,6 +124,21 @@ def public_id(member: str) -> str:
     return hashlib.sha256(member.encode()).hexdigest()[:12]
 
 
+def is_number(v) -> bool:
+    # json.loads accepts NaN/Infinity, which the phones' JSON parser rejects; bools are ints in Python.
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+NAME_JUNK = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def clean_name(name) -> str | None:
+    """Drops control and text-direction characters; None when nothing usable is left."""
+    if not isinstance(name, str) or len(name) > 40:
+        return None
+    return NAME_JUNK.sub("", name).strip() or None
+
+
 def clean_points(raw, now: int) -> list | None:
     """Checks the points a phone sent. Returns None when anything is off."""
     if not isinstance(raw, list) or len(raw) > MAX_POINTS_PER_POST:
@@ -134,11 +150,11 @@ def clean_points(raw, now: int) -> list | None:
         t, lat, lon, acc, spd, brg = p
         if not isinstance(t, int) or not (now - 48 * 3600 * 1000 <= t <= now + 10 * 60 * 1000):
             return None
-        if not all(isinstance(v, (int, float)) for v in (lat, lon)) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        if not all(is_number(v) for v in (lat, lon)) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
             return None
         extras = []
         for v in (acc, spd, brg):
-            if v is not None and not isinstance(v, (int, float)):
+            if v is not None and not is_number(v):
                 return None
             extras.append(v)
         out.append([t, float(lat), float(lon), *extras])
@@ -150,6 +166,7 @@ STORE: Store | None = None
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "live"
+    timeout = 15  # a client that sends its request slowly is dropped instead of holding a thread
 
     def _parts(self):
         url = urlparse(self.path)
@@ -207,7 +224,10 @@ class Handler(BaseHTTPRequestHandler):
         parts, _ = self._parts()
         if len(parts) != 2 or not ID.match(parts[0]) or not ID.match(parts[1]):
             return self._json(404, {"error": "not found"})
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"error": "bad length"})
         if length <= 0 or length > MAX_BODY:
             return self._json(413, {"error": "too large"})
         try:
@@ -215,11 +235,11 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             return self._json(400, {"error": "bad json"})
         now = now_ms()
-        name = body.get("name") if isinstance(body, dict) else None
+        name = clean_name(body.get("name")) if isinstance(body, dict) else None
         points = clean_points(body.get("points", []), now) if isinstance(body, dict) else None
-        if not isinstance(name, str) or not name.strip() or len(name) > 40 or points is None:
+        if name is None or points is None:
             return self._json(400, {"error": "bad update"})
-        error = STORE.post(parts[0], parts[1], name.strip(), points, bool(body.get("ended")), now)
+        error = STORE.post(parts[0], parts[1], name, points, bool(body.get("ended")), now)
         if error:
             return self._json(403, {"error": error})
         self._json(200, {"ok": True})
