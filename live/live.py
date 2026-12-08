@@ -8,10 +8,20 @@ Data is deleted 24 hours after a member last sent anything.
   GET  /live/<room>/data?after=N  -> {"cursor": N2, "members": [{"id", "name", "ended", "updated", "points": [...]}]}
   GET  /live/<room>               -> redirect to the app on Google Play (someone tapped the link without the app)
 
+Shared trails (a saved trip sent to friends; only the app can open it):
+  POST   /live/t/<id>/<owner>  {"name": "...", "end": [lat, lon], "km": 42.1, "data": "<base64url>"}
+  DELETE /live/t/<id>/<owner>  -> the owner turns the link off
+  GET    /live/t/<id>/data     -> {"data": "...", "name": "...", "created": ms} for the app
+  GET    /live/t/<id>          -> a page with the end point only, for browsers and other phones
+"data" is the trail locked by the app (AES-GCM). The key is only in the link after "#", which browsers never
+send, so this server cannot read the trail. Name, end point and length are plain so the page can show them.
+Trails are deleted 90 days after they were shared.
+
 Coolify may strip the "/live" path before passing the request on, so both forms are accepted.
 Standard library only.
 """
 import hashlib
+import html
 import json
 import math
 import os
@@ -28,6 +38,12 @@ _PRIVACY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "privac
 PRIVACY = open(_PRIVACY_FILE, encoding="utf-8").read() if os.path.exists(_PRIVACY_FILE) else "Privacy policy unavailable."
 PLAY_URL = os.environ.get("PLAY_URL", "https://play.google.com/store/apps/details?id=com.aljarra.app")
 ASSETLINKS = os.environ.get("ASSETLINKS", "")  # Android App Links file, so links open the app directly
+# iPhone version of the same thing (Universal Links), for when the app is on the App Store.
+AASA = os.environ.get("AASA", "")
+APP_STORE_URL = os.environ.get("APP_STORE_URL", "")
+TRAIL_KEEP_MS = 90 * 24 * 3600 * 1000
+MAX_TRAIL_BODY = 6 * 1024 * 1024
+MAX_TRAILS = 50000
 KEEP_MS = 24 * 3600 * 1000
 MAX_BODY = 512 * 1024
 MAX_POINTS_PER_POST = 2000
@@ -60,6 +76,9 @@ class Store:
                     t integer, lat real, lon real, acc real, spd real, brg real);
                 create index if not exists points_room on points(room, seq);
                 create index if not exists points_member on points(room, member, seq);
+                create table if not exists trails(
+                    id text primary key, owner text, name text, end_lat real, end_lon real, km real,
+                    data text, created integer);
                 """
             )
 
@@ -105,6 +124,37 @@ class Store:
         cursor = rows[-1][0] if rows else after
         return {"cursor": cursor, "members": list(by_member.values())}
 
+    def put_trail(self, tid: str, owner: str, name: str, end: tuple, km: float, data: str, now: int) -> str | None:
+        """Stores a shared trail. Returns an error text, or None when stored."""
+        owner_hash = hashlib.sha256(owner.encode()).hexdigest()
+        with self.lock:
+            self._cleanup(now)
+            row = self.db.execute("select owner from trails where id=?", (tid,)).fetchone()
+            if row and row[0] != owner_hash:
+                return "taken"
+            if not row and self.db.execute("select count(*) from trails").fetchone()[0] >= MAX_TRAILS:
+                return "full"
+            self.db.execute(
+                "insert or replace into trails values(?,?,?,?,?,?,?,?)",
+                (tid, owner_hash, name, end[0], end[1], km, data, now),
+            )
+            self.db.commit()
+            return None
+
+    def get_trail(self, tid: str, now: int):
+        with self.lock:
+            self._cleanup(now)
+            return self.db.execute(
+                "select name, end_lat, end_lon, km, data, created from trails where id=?", (tid,)
+            ).fetchone()
+
+    def delete_trail(self, tid: str, owner: str) -> bool:
+        owner_hash = hashlib.sha256(owner.encode()).hexdigest()
+        with self.lock:
+            gone = self.db.execute("delete from trails where id=? and owner=?", (tid, owner_hash)).rowcount
+            self.db.commit()
+            return gone > 0
+
     def _cleanup(self, now: int):
         if now - self.last_cleanup < 10 * 60 * 1000:
             return
@@ -116,6 +166,7 @@ class Store:
             (old,),
         )
         self.db.execute("delete from members where updated < ?", (old,))
+        self.db.execute("delete from trails where created < ?", (now - TRAIL_KEEP_MS,))
         self.db.commit()
 
 
@@ -161,6 +212,62 @@ def clean_points(raw, now: int) -> list | None:
     return out
 
 
+DATA = re.compile(r"^[A-Za-z0-9_-]{16,}$")
+
+
+def clean_trail(body) -> tuple | None:
+    """(name, (lat, lon), km, data) from a shared-trail upload, or None when it is not usable."""
+    if not isinstance(body, dict):
+        return None
+    name = clean_trail_name(body.get("name"))
+    end, km, data = body.get("end"), body.get("km"), body.get("data")
+    if name is None or not isinstance(end, list) or len(end) != 2 or not all(is_number(v) for v in end):
+        return None
+    if not (-90 <= end[0] <= 90 and -180 <= end[1] <= 180):
+        return None
+    if not is_number(km) or not (0 <= km < 100000):
+        return None
+    if not isinstance(data, str) or not DATA.match(data):
+        return None
+    return name, (float(end[0]), float(end[1])), float(km), data
+
+
+def clean_trail_name(name) -> str | None:
+    if not isinstance(name, str) or len(name) > 80:
+        return None
+    return NAME_JUNK.sub("", name).strip() or None
+
+
+def trail_page(name: str, lat: float, lon: float, km: float) -> str:
+    """What a browser shows for a trail link: the end point only, and where to get the app."""
+    title = html.escape(name)
+    point = f"{lat:.6f},{lon:.6f}"
+    store = (
+        f'<a class="b dark" href="{html.escape(APP_STORE_URL)}">Aljarra on the App Store · الجرّة على App Store</a>'
+        if APP_STORE_URL else ""
+    )
+    return f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>جرّة: {title}</title>
+<meta property="og:title" content="جرّة: {title} · {km:.0f} كم">
+<meta property="og:description" content="تفتح في تطبيق الجرّة · Opens in the Aljarra app">
+<meta name="robots" content="noindex">
+<style>
+body{{margin:0;background:#f4f1ec;color:#1d1a16;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}}
+.c{{background:#fff;border-radius:18px;margin:16px auto;max-width:440px;padding:20px;box-shadow:0 2px 8px rgba(0,0,0,.08)}}
+h1{{font-size:22px;margin:0 0 6px}} h2{{font-size:18px;margin:0 0 6px}} p{{color:#666;margin:0 0 12px;line-height:1.6}}
+.b{{display:block;text-align:center;padding:14px;border-radius:26px;margin-top:10px;font-weight:700;text-decoration:none}}
+.dark{{background:#1d1a16;color:#fff}} .blue{{background:#e8f0fe;color:#1a56c8}} .grey{{background:#eee;color:#222}}
+.pt{{direction:ltr;text-align:center;font-family:monospace;color:#444}}
+</style></head><body>
+<div class="c"><h1>جرّة: {title}</h1><p>الجرة كاملة تفتح في تطبيق الجرّة فقط.<br>The full trail opens only in the Aljarra app.</p>
+<a class="b dark" href="{html.escape(PLAY_URL)}">حمّل الجرّة من Google Play · Get it on Google Play</a>{store}</div>
+<div class="c"><h2>📍 نقطة النهاية · End point</h2><p class="pt">{point}</p>
+<a class="b blue" href="https://www.google.com/maps/search/?api=1&amp;query={point}">افتح في خرائط قوقل · Google Maps</a>
+<a class="b grey" href="https://maps.apple.com/?q={point}&amp;ll={point}">افتح في خرائط أبل · Apple Maps</a></div>
+</body></html>"""
+
+
 STORE: Store | None = None
 
 
@@ -184,8 +291,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _bytes(self, code: int, data: bytes, kind: str):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         parts, query = self._parts()
+        if parts in ([".well-known", "apple-app-site-association"], ["apple-app-site-association"]) and AASA:
+            return self._bytes(200, AASA.encode(), "application/json")
+        if len(parts) in (2, 3) and parts[0] == "t" and ID.match(parts[1]):
+            if len(parts) == 3 and parts[2] != "data":
+                return self._json(404, {"error": "not found"})
+            row = STORE.get_trail(parts[1], now_ms())
+            if len(parts) == 3:
+                if not row:
+                    return self._json(404, {"error": "not found"})
+                return self._json(200, {"name": row[0], "data": row[4], "created": row[5]})
+            if not row:
+                page = "<!DOCTYPE html><meta charset=utf-8><p>هذي الجرة انتهت أو أوقفها صاحبها. This trail link has ended.</p>"
+                return self._bytes(404, page.encode(), "text/html; charset=utf-8")
+            return self._bytes(200, trail_page(row[0], row[1], row[2], row[3]).encode(), "text/html; charset=utf-8")
         # Coolify strips the route path, so /.well-known/assetlinks.json may arrive here as "/".
         if parts in ([], [".well-known", "assetlinks.json"]) and ASSETLINKS:
             data = ASSETLINKS.encode()
@@ -220,8 +349,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not found"})
 
+    def do_DELETE(self):
+        parts, _ = self._parts()
+        if len(parts) == 3 and parts[0] == "t" and ID.match(parts[1]) and ID.match(parts[2]):
+            if STORE.delete_trail(parts[1], parts[2]):
+                return self._json(200, {"ok": True})
+        self._json(404, {"error": "not found"})
+
+    def _post_trail(self, tid: str, owner: str):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"error": "bad length"})
+        if length <= 0 or length > MAX_TRAIL_BODY:
+            return self._json(413, {"error": "too large"})
+        try:
+            body = json.loads(self.rfile.read(length))
+        except (ValueError, UnicodeDecodeError):
+            return self._json(400, {"error": "bad json"})
+        trail = clean_trail(body)
+        if trail is None:
+            return self._json(400, {"error": "bad trail"})
+        error = STORE.put_trail(tid, owner, *trail, now_ms())
+        if error:
+            return self._json(403 if error == "taken" else 507, {"error": error})
+        self._json(200, {"ok": True})
+
     def do_POST(self):
         parts, _ = self._parts()
+        if len(parts) == 3 and parts[0] == "t" and ID.match(parts[1]) and ID.match(parts[2]):
+            return self._post_trail(parts[1], parts[2])
         if len(parts) != 2 or not ID.match(parts[0]) or not ID.match(parts[1]):
             return self._json(404, {"error": "not found"})
         try:

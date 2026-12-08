@@ -127,6 +127,13 @@ the map is only in the app. No accounts: a group is a long random link the app m
 3. Opening a group link in a browser (someone without the app) sends them to the app on Google Play.
    Set `PLAY_URL` in `docker-compose.yml` once the app id is final.
 
+**Shared trails.** The app can also send a saved trip to friends as a link (`/live/t/<id>#<key>`). The trip is locked
+on the phone (AES-GCM) and the key stays after the `#`, which browsers never send, so the server can't read it.
+The app opens the full trip. A browser (or an iPhone without the app) gets a page with the end point only, and
+Google Play / App Store buttons. Links are deleted when the owner turns them off, or after 90 days. For the iPhone
+app later: set `AASA` and `APP_STORE_URL` in `docker-compose.yml`, and add a Coolify path entry for
+`/.well-known/apple-app-site-association`.
+
 What it keeps: each phone's name, its positions while sharing, and when it last sent. Everything about a phone is
 deleted 24 hours after it last sent anything. There is no access log. A group holds up to 20 phones, and each phone
 keeps at most its newest 20,000 points.
