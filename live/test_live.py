@@ -145,3 +145,55 @@ class LiveTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+TRAIL = "T" * 22
+OWNER = "o" * 32
+
+
+class TrailTest(LiveTest):
+    def trail(self, owner=OWNER, **extra):
+        body = {"name": "رحلة سدير", "end": [25.61, 45.33], "km": 42.1, "data": "A" * 40}
+        body.update(extra)
+        return self.call("POST", f"/live/t/{TRAIL}/{owner}", body)
+
+    def test_app_gets_the_locked_trail_and_browsers_get_only_the_end_point(self):
+        self.assertEqual(200, self.trail()[0])
+        status, body, _ = self.call("GET", f"/live/t/{TRAIL}/data")
+        self.assertEqual((200, "A" * 40, "رحلة سدير"), (status, body["data"], body["name"]))
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        conn.request("GET", f"/t/{TRAIL}")  # Coolify may strip "/live"
+        page = conn.getresponse()
+        text = page.read().decode()
+        conn.close()
+        self.assertEqual(200, page.status)
+        self.assertIn("25.610000,45.330000", text)
+        self.assertIn("رحلة سدير", text)
+        self.assertNotIn("A" * 40, text)
+
+    def test_only_the_owner_can_replace_or_stop_a_link(self):
+        self.trail()
+        self.assertEqual(403, self.trail(owner="x" * 32)[0])
+        self.assertEqual(404, self.call("DELETE", f"/live/t/{TRAIL}/{'x' * 32}")[0])
+        self.assertEqual(200, self.call("DELETE", f"/live/t/{TRAIL}/{OWNER}")[0])
+        self.assertEqual(404, self.call("GET", f"/live/t/{TRAIL}/data")[0])
+
+    def test_bad_trails_are_refused(self):
+        self.assertEqual(400, self.trail(end=[95, 45])[0])
+        self.assertEqual(400, self.trail(data="not base64!")[0])
+        self.assertEqual(400, self.trail(name="")[0])
+        self.assertEqual(400, self.trail(km=float("nan"))[0])
+
+    def test_names_are_escaped_on_the_page(self):
+        self.trail(name="<script>x</script>")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        conn.request("GET", f"/live/t/{TRAIL}")
+        text = conn.getresponse().read().decode()
+        conn.close()
+        self.assertNotIn("<script>", text)
+
+    def test_trails_are_deleted_after_90_days(self):
+        self.trail()
+        live.STORE.last_cleanup = 0
+        live.STORE.get_trail(TRAIL, live.now_ms() + live.TRAIL_KEEP_MS + 11 * 60 * 1000)
+        self.assertEqual(404, self.call("GET", f"/live/t/{TRAIL}/data")[0])
