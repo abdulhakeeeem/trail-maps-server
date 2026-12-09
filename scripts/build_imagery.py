@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
+from pmtiles.reader import MmapSource, Reader as PmtilesReader, all_tiles
 from pmtiles.tile import Compression, TileType, zxy_to_tileid
 from pmtiles.writer import write as pmtiles_write
 from pystac_client import Client
@@ -76,10 +77,35 @@ def find_scenes(bbox, days, max_cloud, per_grid):
         key = item.properties.get("grid:code") or item.properties.get("s2:mgrs_tile") or item.id[:12]
         groups.setdefault(key, []).append(item)
     chosen = []
-    for key, group in groups.items():
-        group.sort(key=lambda i: i.properties.get("eo:cloud_cover", 100))
-        chosen.extend(group[:per_grid])
+    for group in groups.values():
+        chosen.extend(pick_scenes(group, per_grid))
     return chosen
+
+
+def nodata_percent(item):
+    return float(item.properties.get("s2:nodata_pixel_percentage") or 0.0)
+
+
+def pick_scenes(group, per_grid):
+    """The best scenes of one Sentinel-2 grid square.
+
+    A scene at the edge of a satellite pass covers only a sliver of its square (80 % and more "no data") but
+    often reports 0 % cloud. Picking by cloud alone once chose only slivers for some squares and left the rest
+    of the square empty (the square holes in the map). So full scenes come first. Where no pass covers the
+    whole square, the best scenes of every pass are kept, so together they fill it.
+    """
+    by_cloud = lambda i: i.properties.get("eo:cloud_cover", 100)
+    full = sorted((i for i in group if nodata_percent(i) < 2.0), key=by_cloud)[:per_grid]
+    if len(full) >= per_grid:
+        return full
+    passes = {}
+    for item in group:
+        if nodata_percent(item) >= 2.0:
+            lon, lat = (item.properties.get("proj:centroid") or {}).get("lon", 0), (item.properties.get("proj:centroid") or {}).get("lat", 0)
+            # Scenes of the same pass cover the same part of the square, so their data centres sit close together.
+            passes.setdefault((round(lon * 5), round(lat * 5)), []).append(item)
+    partial = [i for p in passes.values() for i in sorted(p, key=by_cloud)[:per_grid]]
+    return full + partial
 
 
 def reflectance_params(item):
@@ -158,19 +184,31 @@ def scene_years(scenes):
 
 def finish_pmtiles(db, out, bbox, minz, maxz, years, name, description):
     """Builds the lower zoom levels from the tiles at maxz, then writes everything to one .pmtiles file."""
+    # Where a lower-zoom tile has no picture (past the border, or the sea), it is left see-through, so the app's
+    # land and sea show there instead of square sand-coloured blocks. Those tiles are WebP with transparency;
+    # the rest stay JPEG. The map libraries read both, whatever the file name says.
+    see_through = set()
     for z in range(maxz - 1, minz - 1, -1):
         parents = {(x // 2, y // 2) for (x, y) in db.execute("select x, y from tiles where z=?", (z + 1,))}
         for px, py in sorted(parents):
-            canvas = Image.new("RGB", (TILE * 2, TILE * 2), FILL)
+            canvas = Image.new("RGBA", (TILE * 2, TILE * 2), (0, 0, 0, 0))
+            holes = False
             for dx in (0, 1):
                 for dy in (0, 1):
-                    row = db.execute(
-                        "select data from tiles where z=? and x=? and y=?", (z + 1, px * 2 + dx, py * 2 + dy)
-                    ).fetchone()
+                    cx, cy = px * 2 + dx, py * 2 + dy
+                    row = db.execute("select data from tiles where z=? and x=? and y=?", (z + 1, cx, cy)).fetchone()
                     if row:
-                        canvas.paste(Image.open(io.BytesIO(row[0])).convert("RGB"), (dx * TILE, dy * TILE))
+                        canvas.paste(Image.open(io.BytesIO(row[0])).convert("RGBA"), (dx * TILE, dy * TILE))
+                        holes = holes or (z + 1, cx, cy) in see_through
+                    else:
+                        holes = True
+            small = canvas.resize((TILE, TILE), Image.LANCZOS)
             buffer = io.BytesIO()
-            canvas.resize((TILE, TILE), Image.LANCZOS).save(buffer, "JPEG", quality=85, optimize=True)
+            if holes:
+                small.save(buffer, "WEBP", quality=80, method=4)
+                see_through.add((z, px, py))
+            else:
+                small.convert("RGB").save(buffer, "JPEG", quality=85, optimize=True)
             db.execute("insert into tiles values (?,?,?,?)", (z, px, py, buffer.getvalue()))
         db.commit()
         print(f"  zoom {z}: {len(parents)} tiles", flush=True)
@@ -241,6 +279,69 @@ def near_polygon(lon, lat, polygon, margin):
         if math.hypot(lon - (x1 + t * dx), lat - (y1 + t * dy)) < margin:
             close = True
     return inside or close
+
+
+def import_finished_map(db, path, maxz):
+    """Copies the top-zoom tiles of an existing map into the work database once, so only missing tiles get built."""
+    if db.execute("select 1 from done_cells where name='imported'").fetchone():
+        return
+    if not os.path.exists(path):
+        sys.exit(f"--fill-gaps: {path} does not exist yet. Build the map first.")
+    print(f"Reading the finished map {path} ...", flush=True)
+    with open(path, "rb") as f:
+        source = MmapSource(f)
+        attribution = PmtilesReader(source).metadata().get("attribution", "")
+        count = 0
+        for (z, x, y), data in all_tiles(source):
+            if z == maxz:
+                db.execute("insert or replace into tiles values (?,?,?,?)", (z, x, y, data))
+                count += 1
+                if count % 20000 == 0:
+                    db.commit()
+    for word in attribution.replace("-", " ").split():
+        if word.isdigit() and len(word) == 4:
+            db.execute("insert or ignore into years values (?)", (int(word),))
+    db.execute("insert or replace into done_cells values ('imported')")
+    db.commit()
+    print(f"  {count} tiles at zoom {maxz} kept", flush=True)
+
+
+FILL_CLOSE = 8  # JPEG shifts colours a little
+
+
+def is_patchy(data):
+    """True when more than 1 % of a tile is the sand fill colour, i.e. part of it had no picture."""
+    image = Image.open(io.BytesIO(data))
+    image.draft("RGB", (64, 64))
+    pixels = np.asarray(image.convert("RGB"), dtype="int16")
+    close = (np.abs(pixels - np.array(FILL, dtype="int16")) <= FILL_CLOSE).all(axis=2)
+    return close.mean() > 0.01
+
+
+def needs_fill(db, z, tile, clip):
+    """Missing or partly empty tiles inside the country (not the sea and neighbours kept by the margin)."""
+    x, y = tile
+    if clip:
+        west, south, east, north = tile_lonlat_bounds(x, y, z)
+        if not near_polygon((west + east) / 2, (south + north) / 2, clip, 0.05):
+            return False
+    row = db.execute("select data from tiles where z=? and x=? and y=?", (z, x, y)).fetchone()
+    return row is None or is_patchy(row[0])
+
+
+def footprint_has(scene, tile, z):
+    """True when the scene's real data outline (not its box) reaches the tile, so empty slivers are not downloaded."""
+    geometry = scene.geometry or {}
+    rings = []
+    if geometry.get("type") == "Polygon":
+        rings = [geometry["coordinates"][0]]
+    elif geometry.get("type") == "MultiPolygon":
+        rings = [polygon[0] for polygon in geometry["coordinates"]]
+    if not rings:
+        return True
+    west, south, east, north = tile_lonlat_bounds(*tile, z)
+    lon, lat = (west + east) / 2, (south + north) / 2
+    return any(near_polygon(lon, lat, [tuple(p[:2]) for p in ring], (east - west)) for ring in rings)
 
 
 def split_bbox(bbox, step):
@@ -316,6 +417,9 @@ def main():
                              "and a stopped build continues where it left off when you start it again")
     parser.add_argument("--clip", choices=sorted(CLIPS), help="only build tiles near this country's outline")
     parser.add_argument("--download-workers", type=int, default=4, help="scenes downloaded at the same time")
+    parser.add_argument("--fill-gaps", action="store_true",
+                        help="keep the finished map (--out) and only build the tiles it is missing, then write it again. "
+                             "Use with the same AREA and --chunk-deg as the first build")
     args = parser.parse_args()
 
     bbox_text = args.bbox or os.environ.get("BBOX")
@@ -339,6 +443,10 @@ def main():
     db.execute("create table if not exists tiles (z integer, x integer, y integer, data blob, primary key (z, x, y))")
     db.execute("create table if not exists done_cells (name text primary key)")
     db.execute("create table if not exists years (y integer primary key)")
+    if args.fill_gaps:
+        if not chunked:
+            sys.exit("--fill-gaps needs --chunk-deg (use the same value as the first build).")
+        import_finished_map(db, args.out, maxz)
 
     skipped = []
     for index, cell in enumerate(cells, 1):
@@ -348,6 +456,8 @@ def main():
             print(f"{label}{name}: already done", flush=True)
             continue
         top_tiles = owned_tiles(cell, maxz, chunked, clip)
+        if args.fill_gaps:
+            top_tiles = [t for t in top_tiles if needs_fill(db, maxz, t, clip)]
         print(f"{label}Area {name}: {len(top_tiles)} tiles at zoom {maxz}", flush=True)
         if len(top_tiles) > 60000 and not args.yes:
             sys.exit("That is a very large area. Use a smaller AREA, add --chunk-deg 3, or add --yes.")
@@ -374,6 +484,8 @@ def main():
             skipped.append(name)
             continue
         scenes = scenes_over_tiles(scenes, top_tiles, maxz)
+        if args.fill_gaps:
+            scenes = [s for s in scenes if any(footprint_has(s, t, maxz) for t in top_tiles)]
         print(f"Using {len(scenes)} scenes", flush=True)
         if len(scenes) > 60 and not args.yes and not args.remote and not chunked:
             sys.exit("That needs many downloads (about 300 MB per scene). Use a smaller AREA, add --chunk-deg 3, or add --yes.")
