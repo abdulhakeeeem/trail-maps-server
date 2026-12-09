@@ -115,6 +115,39 @@ at a time, and if it stops (restart, power cut) you start the same command again
    to retry just those blocks.
 4. To start over from nothing, delete `/work/tiles.sqlite` first.
 
+## World overview and the Middle East (roads and names)
+
+The app draws land, sea, borders and place names from two files, so a zoomed-out map is never blank:
+
+- `world.pmtiles`: the whole world at low detail (zoom 0 to 6, about 45 MB). The app stretches it at closer zooms.
+- `roads.pmtiles`: roads and names in detail. `AREA=me` covers the Middle East, Egypt and Turkey to Iran and Yemen
+  (about 4.3 GB, minutes to build). It replaces the Saudi-only file.
+
+In the **builder** terminal:
+
+```
+/app/build_world.sh
+AREA=me /app/build_roads.sh
+```
+
+The `tiles` service serves them at `/world/{z}/{x}/{y}.mvt` and `/roads/{z}/{x}/{y}.mvt` without a restart.
+The `style` service also serves a roads-only style at `/style.json/roads`, which Saved maps uses to keep a whole country.
+
+## Filling holes in the satellite map
+
+Older builds picked, for some Sentinel-2 grid squares, only scenes from the edge of a satellite pass. Those cover a
+sliver of the square, so the rest of it stayed empty (square holes in the map). The builder now prefers full scenes.
+To repair a finished map without building it all again, run the same command with `--fill-gaps`. It keeps every tile
+that is there and only builds the missing or partly empty ones inside the country, then writes the map again:
+
+```
+AREA=ksa setsid nohup /app/build_imagery.sh --chunk-deg 3 --workers 6 --fill-gaps >> /work/imagery_fill.log 2>&1 < /dev/null &
+tail -f /work/imagery_fill.log
+```
+
+It needs free disk for one more copy of the map while it runs. Lower zoom tiles past the border are now see-through
+(WebP), so the app's land and sea show there instead of sand-coloured squares.
+
 ## Live location sharing
 
 The `live` service lets friends in one group see each other's position and route in the app. There is no web page:
