@@ -37,6 +37,47 @@ class LiveTest(unittest.TestCase):
         points = points if points is not None else [[now, 24.7, 46.6, 5.0, 12.0, 90.0]]
         return self.call("POST", f"{prefix}/{ROOM}/{member}", {"name": name, "points": points, "ended": ended})
 
+    def test_private_invite(self):
+        import hashlib
+        import tempfile
+        import uuid
+        from unittest.mock import patch
+
+        code = "a" * 43
+        body = {"invite": code, "installation": str(uuid.uuid4())}
+        url = "/live/premium/verify"
+        with tempfile.TemporaryDirectory(dir=".") as folder, patch.dict("os.environ", {
+            "LIVE_DB": folder + "/test.sqlite",
+            "PREMIUM_INVITE_HASHES": hashlib.sha256(code.encode()).hexdigest(),
+            "FRIEND_HIGHRES_TILES_URL": "https://example.com/{z}/{x}/{y}",
+        }):
+            for _ in range(2):
+                status, result, _ = self.call("POST", url, body)
+                self.assertEqual(200, status)
+                self.assertTrue(result["complimentary"])
+                self.assertTrue(result["mapTiles"])
+            self.assertEqual(403, self.call("POST", url, dict(body, installation=str(uuid.uuid4())))[0])
+            self.assertEqual(403, self.call("POST", url, dict(body, invite="b"*43))[0])
+
+    def test_purchase_restore_and_expiry(self):
+        import entitlements
+        from unittest.mock import patch
+
+        item = {"productId": "aljarra_premium", "offerDetails": {"basePlanId": "annual"},
+                "expiryTime": "2030-01-01T00:00:00Z"}
+        purchase = {"subscriptionState": "SUBSCRIPTION_STATE_ACTIVE", "lineItems": [item]}
+        expires = entitlements.subscription_expiry(purchase, 1)
+        self.assertGreater(expires, 1)
+        self.assertEqual(0, entitlements.subscription_expiry(purchase, expires))
+        purchase["subscriptionState"] = "SUBSCRIPTION_STATE_EXPIRED"
+        self.assertEqual(0, entitlements.subscription_expiry(purchase, 1))
+        with patch("entitlements.verify_play", side_effect=[expires, expires, 0, TimeoutError()]):
+            for expected in [expires, expires, 0, None]:
+                status, result, _ = self.call("POST", "/premium/verify", {"purchaseToken": "t"*32})
+                self.assertEqual(503 if expected is None else 200, status)
+                self.assertEqual(expected, result.get("premiumUntil"))
+                self.assertNotIn("mapTiles", result)
+
     def test_friends_see_each_other_and_only_new_points_after_the_cursor(self):
         self.assertEqual(200, self.send(ANNA)[0])
         self.assertEqual(200, self.send(BADR, name="Badr", prefix="")[0])  # Coolify may strip "/live"

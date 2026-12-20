@@ -1,6 +1,7 @@
 FROM python:3.13-slim
 WORKDIR /app
-COPY live.py privacy.html ./
+RUN pip install --no-cache-dir "google-auth[requests]>=2.40,<3"
+COPY live.py entitlements.py privacy.html ./
 # Runs as a normal user; the data volume is the only place it writes.
 RUN useradd --uid 10001 live && mkdir /livedata && chown live /livedata
 USER live

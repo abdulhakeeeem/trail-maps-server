@@ -27,6 +27,7 @@ import math
 import os
 import re
 import sqlite3
+from entitlements import entitlement
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -375,8 +376,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403 if error == "taken" else 507, {"error": error})
         self._json(200, {"ok": True})
 
+    def _post_entitlement(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 < length <= 4096:
+                return self._json(413, {"error": "invalid length"})
+            body = json.loads(self.rfile.read(length))
+        except (ValueError, UnicodeDecodeError):
+            return self._json(400, {"error": "invalid json"})
+        return self._json(*entitlement(body, now_ms()))
+
     def do_POST(self):
         parts, _ = self._parts()
+        if parts == ["premium", "verify"]:
+            return self._post_entitlement()
         if len(parts) == 3 and parts[0] == "t" and ID.match(parts[1]) and ID.match(parts[2]):
             return self._post_trail(parts[1], parts[2])
         if len(parts) != 2 or not ID.match(parts[0]) or not ID.match(parts[1]):
