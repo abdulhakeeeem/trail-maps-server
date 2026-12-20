@@ -1,5 +1,7 @@
 """Verify Aljarra Premium credentials without storing purchase or invite tokens."""
+import base64
 import hashlib
+import json
 import sqlite3
 from contextlib import closing
 import os
@@ -38,7 +40,15 @@ def verify_play(token, now):
     from google.auth.transport.requests import AuthorizedSession
     from urllib.parse import quote
 
-    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/androidpublisher"])
+    scopes = ["https://www.googleapis.com/auth/androidpublisher"]
+    encoded_credentials = os.environ.get("PLAY_SERVICE_ACCOUNT_B64")
+    if encoded_credentials:
+        from google.oauth2.service_account import Credentials
+
+        account = json.loads(base64.b64decode(encoded_credentials, validate=True))
+        credentials = Credentials.from_service_account_info(account, scopes=scopes)
+    else:
+        credentials, _ = google.auth.default(scopes=scopes)
     root = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/" + PACKAGE
     encoded = quote(token, safe="")
     with AuthorizedSession(credentials) as session:
