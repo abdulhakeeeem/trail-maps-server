@@ -146,7 +146,7 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(live.PLAY_URL, response.getheader("Location"))
 
     def test_privacy_page_is_public_html_with_or_without_the_route_path(self):
-        for path in ("/live/privacy", "/privacy"):
+        for path in ("/live/privacy", "/privacy", "/live/support", "/support"):
             status, _, response = self.call("GET", path)
             self.assertEqual(200, status)
             self.assertIn("text/html", response.getheader("Content-Type"))

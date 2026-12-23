@@ -34,9 +34,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 DB_PATH = os.environ.get("LIVE_DB", "/livedata/live.sqlite")
-# The app's privacy policy (Google Play needs a public link): https://<host>/live/privacy
-_PRIVACY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "privacy.html")
-PRIVACY = open(_PRIVACY_FILE, encoding="utf-8").read() if os.path.exists(_PRIVACY_FILE) else "Privacy policy unavailable."
+# Public pages the app stores ask for: https://<host>/live/privacy and https://<host>/live/support
+def _page(name: str) -> str:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".html")
+    if not os.path.exists(path):
+        return "Page unavailable."
+    with open(path, encoding="utf-8") as file:
+        return file.read()
+
+
+PAGES = {name: _page(name) for name in ("privacy", "support")}
 PLAY_URL = os.environ.get("PLAY_URL", "https://play.google.com/store/apps/details?id=com.aljarra.app")
 ASSETLINKS = os.environ.get("ASSETLINKS", "")  # Android App Links file, so links open the app directly
 # iPhone version of the same thing (Universal Links), for when the app is on the App Store.
@@ -327,8 +334,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parts == ["health"]:
             return self._json(200, {"ok": True})
-        if parts == ["privacy"]:
-            data = PRIVACY.encode()
+        if len(parts) == 1 and parts[0] in PAGES:
+            data = PAGES[parts[0]].encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
