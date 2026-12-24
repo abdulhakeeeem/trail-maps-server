@@ -11,7 +11,8 @@ from datetime import datetime
 PACKAGE = "com.aljarra.app"
 PRODUCT = "aljarra_premium"
 PLAN = "annual"
-INVITE = re.compile(r"[A-Za-z0-9_-]{43}")
+# 8 letters and digits, easy to type; the first invites were 43 characters and still work.
+INVITE = re.compile(r"[A-Z0-9]{8}|[A-Za-z0-9_-]{43}")
 VALID_STATES = {
     "SUBSCRIPTION_STATE_ACTIVE",
     "SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
