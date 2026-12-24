@@ -140,6 +140,47 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(403, self.send("z" * 22)[0])
         self.assertEqual(200, self.send(f"{0:022d}")[0])  # an existing member can still send
 
+    def page(self, path, headers):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read().decode(), response
+
+    def test_the_same_invite_link_serves_an_iphone_and_an_android_phone(self):
+        iphone = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"}
+        android = {"User-Agent": "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36"}
+        status, body, response = self.page(f"/live/{ROOM}", iphone)
+        self.assertEqual(200, status)
+        self.assertIn("text/html", response.getheader("Content-Type"))
+        self.assertIn("Copy the link", body)
+        self.assertNotIn("play.google.com", body)
+        status, _, response = self.page(f"/live/{ROOM}", android)
+        self.assertEqual(302, status)
+        self.assertEqual(live.PLAY_URL, response.getheader("Location"))
+        # The App Store button appears once the address is set.
+        old = live.APP_STORE_URL
+        live.APP_STORE_URL = "https://apps.apple.com/app/id1"
+        try:
+            self.assertIn("apps.apple.com/app/id1", self.page(f"/live/{ROOM}", iphone)[1])
+        finally:
+            live.APP_STORE_URL = old
+
+    def test_iphones_are_told_that_only_group_invites_open_the_app(self):
+        for path, headers in (
+            ("/.well-known/apple-app-site-association", {}),
+            ("/apple-app-site-association", {}),
+            ("/", {"X-Forwarded-Prefix": "/.well-known/apple-app-site-association"}),
+        ):
+            status, body, response = self.page(path, headers)
+            self.assertEqual(200, status, path)
+            self.assertEqual("application/json", response.getheader("Content-Type"))
+            details = json.loads(body)["applinks"]["details"][0]
+            self.assertEqual(["8S76Q2TMQJ.com.aljarra.app"], details["appIDs"])
+            self.assertEqual({"/": "/live/*"}, details["components"][-1])
+            self.assertIn({"/": "/live/t/*", "exclude": True}, details["components"])
+        # Without that header "/" stays the Android file (or nothing), as before.
+        self.assertNotIn("applinks", self.page("/", {})[1])
+
     def test_link_without_the_app_goes_to_google_play(self):
         status, _, response = self.call("GET", f"/live/{ROOM}")
         self.assertEqual(302, status)

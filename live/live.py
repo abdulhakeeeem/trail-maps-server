@@ -47,7 +47,14 @@ PAGES = {name: _page(name) for name in ("privacy", "support")}
 PLAY_URL = os.environ.get("PLAY_URL", "https://play.google.com/store/apps/details?id=com.aljarra.app")
 ASSETLINKS = os.environ.get("ASSETLINKS", "")  # Android App Links file, so links open the app directly
 # iPhone version of the same thing (Universal Links), for when the app is on the App Store.
-AASA = os.environ.get("AASA", "")
+# It tells iPhones which links open the app: a group invite (/live/<group>) and nothing else. Trail links,
+# the pages and the app's own calls stay in the browser. Set AASA only to replace this file whole.
+APPLE_APP = os.environ.get("APPLE_APP", "") or "8S76Q2TMQJ.com.aljarra.app"
+AASA = os.environ.get("AASA", "") or json.dumps({"applinks": {"details": [{"appIDs": [APPLE_APP], "components": [
+    {"/": "/live/t/*", "exclude": True}, {"/": "/live/privacy", "exclude": True}, {"/": "/live/support", "exclude": True},
+    {"/": "/live/health", "exclude": True}, {"/": "/live/premium/*", "exclude": True}, {"/": "/live/*/*", "exclude": True},
+    {"/": "/live/*"},
+]}]}}, separators=(",", ":"))
 APP_STORE_URL = os.environ.get("APP_STORE_URL", "")
 TRAIL_KEEP_MS = 90 * 24 * 3600 * 1000
 MAX_TRAIL_BODY = 6 * 1024 * 1024
@@ -246,6 +253,37 @@ def clean_trail_name(name) -> str | None:
     return NAME_JUNK.sub("", name).strip() or None
 
 
+def apple_device(agent: str) -> bool:
+    """True for a browser on an iPhone or iPad, by what the browser says about itself."""
+    return any(word in agent for word in ("iPhone", "iPad", "iPod"))
+
+
+def invite_page() -> str:
+    """What an iPhone's browser shows for a group invite: how to join in the app, and the link to copy."""
+    store = (
+        f'<a class="b grey" href="{html.escape(APP_STORE_URL)}">الجرّة على App Store · Aljarra on the App Store</a>'
+        if APP_STORE_URL else ""
+    )
+    return f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>الجرّة: دعوة إلى رحلة مباشرة</title>
+<meta property="og:title" content="تابع رحلتي مباشرة في الجرّة">
+<meta property="og:description" content="تفتح في تطبيق الجرّة · Opens in the Aljarra app">
+<meta name="robots" content="noindex">
+<style>
+body{{margin:0;background:#f4f1ec;color:#1d1a16;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}}
+.c{{background:#fff;border-radius:18px;margin:16px auto;max-width:440px;padding:20px;box-shadow:0 2px 8px rgba(0,0,0,.08)}}
+h1{{font-size:22px;margin:0 0 6px}} p{{color:#666;margin:0 0 12px;line-height:1.6}}
+.b{{display:block;width:100%;box-sizing:border-box;text-align:center;padding:14px;border:0;border-radius:26px;margin-top:10px;font:inherit;font-weight:700;text-decoration:none}}
+.dark{{background:#1d1a16;color:#fff}} .grey{{background:#eee;color:#222}}
+</style></head><body>
+<div class="c"><h1>دعوة إلى رحلة مباشرة · A live trip invite</h1>
+<p>افتح تطبيق الجرّة، اضغط زر المجموعة على الخريطة، ثم الصق هذا الرابط.<br>
+Open the Aljarra app, tap the group button on the map, then paste this link.</p>
+<button class="b dark" onclick="navigator.clipboard.writeText(location.href).then(()=>this.textContent='تم النسخ · Copied')">نسخ الرابط · Copy the link</button>{store}</div>
+</body></html>"""
+
+
 def trail_page(name: str, lat: float, lon: float, km: float) -> str:
     """What a browser shows for a trail link: the end point only, and where to get the app."""
     title = html.escape(name)
@@ -309,7 +347,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts, query = self._parts()
-        if parts in ([".well-known", "apple-app-site-association"], ["apple-app-site-association"]) and AASA:
+        # Coolify strips the route path, so the iPhone's file may arrive as "/": the proxy then says which path it cut.
+        cut = self.headers.get("X-Forwarded-Prefix") or ""
+        if parts in ([".well-known", "apple-app-site-association"], ["apple-app-site-association"]) or (
+            not parts and cut.endswith("apple-app-site-association")
+        ):
             return self._bytes(200, AASA.encode(), "application/json")
         if len(parts) in (2, 3) and parts[0] == "t" and ID.match(parts[1]):
             if len(parts) == 3 and parts[2] != "data":
@@ -349,7 +391,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "bad after"})
             return self._json(200, STORE.read(parts[0], after, now_ms()))
         if len(parts) == 1 and ID.match(parts[0]):
-            # Someone tapped the link without the app installed: send them to Google Play.
+            # One invite link for every phone. With the app installed the phone opens it and never comes here.
+            # Without it: an iPhone gets the steps to join (and the App Store, once the app is there);
+            # every other phone goes to Google Play.
+            if apple_device(self.headers.get("User-Agent") or ""):
+                return self._bytes(200, invite_page().encode(), "text/html; charset=utf-8")
             self.send_response(302)
             self.send_header("Location", PLAY_URL)
             self.send_header("Content-Length", "0")
