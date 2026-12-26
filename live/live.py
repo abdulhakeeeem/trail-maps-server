@@ -5,22 +5,31 @@ Each phone also makes its own random member id, which works as its write key and
 Data is deleted 24 hours after a member last sent anything.
 
   POST /live/<room>/<member>      {"name": "...", "points": [[t_ms, lat, lon, acc, speed, bearing], ...], "ended": false}
-  GET  /live/<room>/data?after=N  -> {"cursor": N2, "members": [{"id", "name", "ended", "updated", "points": [...]}]}
+  GET  /live/<room>/data?after=N  -> {"cursor": N2, "members": [{"id", "name", "ended", "updated", "points": [...]}], "plan": ...}
+  POST /live/<room>/<member>/plan {"key": "...", "rev": 7, "meet": {"lat", "lon", "name"}, "trail": {"id", "key", "name", "km"}}
   GET  /live/<room>               -> redirect to the app on Google Play (someone tapped the link without the app)
+
+"plan" is one meeting point and one shared trail for the whole group, or null; old apps ignore it. Only the phone
+that started the group can set it: the group id is the hash of a key that phone keeps, so no account is needed.
+"rev" goes up with every change (0 is the empty plan a new group starts with). A plan with a lower number than the
+one here was held up on a weak signal: it is answered with 200 like any other and changes nothing.
+The plan is deleted with the group. For a group trail this server holds the trail's key as long as the plan exists.
 
 Shared trails (a saved trip sent to friends; only the app can open it):
   POST   /live/t/<id>/<owner>  {"name": "...", "end": [lat, lon], "km": 42.1, "data": "<base64url>"}
   DELETE /live/t/<id>/<owner>  -> the owner turns the link off
   GET    /live/t/<id>/data     -> {"data": "...", "name": "...", "created": ms} for the app
-  GET    /live/t/<id>          -> a page with the end point only, for browsers and other phones
+  GET    /live/t/<id>          -> a page with the end point only, for browsers without the app
 "data" is the trail locked by the app (AES-GCM). The key is only in the link after "#", which browsers never
-send, so this server cannot read the trail. Name, end point and length are plain so the page can show them.
+send, so this server cannot read the trail (except one chosen for a live group, see "plan"). Name, end point and length are plain so the page can show them.
 Trails are deleted 90 days after they were shared.
 
 Coolify may strip the "/live" path before passing the request on, so both forms are accepted.
 Standard library only.
 """
+import base64
 import hashlib
+import hmac
 import html
 import json
 import math
@@ -46,12 +55,13 @@ def _page(name: str) -> str:
 PAGES = {name: _page(name) for name in ("privacy", "support")}
 PLAY_URL = os.environ.get("PLAY_URL", "https://play.google.com/store/apps/details?id=com.aljarra.app")
 ASSETLINKS = os.environ.get("ASSETLINKS", "")  # Android App Links file, so links open the app directly
-# iPhone version of the same thing (Universal Links), for when the app is on the App Store.
-# It tells iPhones which links open the app: a group invite (/live/<group>) and nothing else. Trail links,
-# the pages and the app's own calls stay in the browser. Set AASA only to replace this file whole.
+# iPhone version of the same thing (Universal Links). It tells iPhones which links open the app: a group invite
+# (/live/<group>) and a shared trail (/live/t/<id>). The pages and the app's own calls stay in the browser.
+# The first line that fits a link decides, and "*" also stands for "/". Set AASA only to replace this file whole.
 APPLE_APP = os.environ.get("APPLE_APP", "") or "8S76Q2TMQJ.com.aljarra.app"
 AASA = os.environ.get("AASA", "") or json.dumps({"applinks": {"details": [{"appIDs": [APPLE_APP], "components": [
-    {"/": "/live/t/*", "exclude": True}, {"/": "/live/privacy", "exclude": True}, {"/": "/live/support", "exclude": True},
+    {"/": "/live/t/*/*", "exclude": True}, {"/": "/live/t/*"},
+    {"/": "/live/privacy", "exclude": True}, {"/": "/live/support", "exclude": True},
     {"/": "/live/health", "exclude": True}, {"/": "/live/premium/*", "exclude": True}, {"/": "/live/*/*", "exclude": True},
     {"/": "/live/*"},
 ]}]}}, separators=(",", ":"))
@@ -61,6 +71,7 @@ MAX_TRAIL_BODY = 6 * 1024 * 1024
 MAX_TRAILS = 50000
 KEEP_MS = 24 * 3600 * 1000
 MAX_BODY = 512 * 1024
+MAX_PLAN_BODY = 4096
 MAX_POINTS_PER_POST = 2000
 MAX_POINTS_PER_MEMBER = 20000
 MAX_MEMBERS = 20
@@ -94,6 +105,8 @@ class Store:
                 create table if not exists trails(
                     id text primary key, owner text, name text, end_lat real, end_lon real, km real,
                     data text, created integer);
+                create table if not exists plans(
+                    room text primary key, leader text, rev integer, data text, updated integer);
                 """
             )
 
@@ -132,12 +145,34 @@ class Store:
                 (room, after, MAX_POINTS_PER_REPLY),
             ).fetchall()
             members = self.db.execute("select member, name, ended, updated from members where room=?", (room,)).fetchall()
+            plan = self.db.execute("select leader, rev, data from plans where room=?", (room,)).fetchone()
+            newest = [] if len(rows) < MAX_POINTS_PER_REPLY else self.db.execute(
+                "select p.seq, m.member, p.t, p.lat, p.lon, p.acc, p.spd, p.brg from members m join points p on p.seq=("
+                "select max(seq) from points where room=m.room and member=m.member) where m.room=?",
+                (room,),
+            ).fetchall()
         by_member = {m[0]: {"id": public_id(m[0]), "name": m[1], "ended": bool(m[2]), "updated": m[3], "points": []} for m in members}
         for seq, member, *point in rows:
             if member in by_member:
                 by_member[member]["points"].append(point)
         cursor = rows[-1][0] if rows else after
-        return {"cursor": cursor, "members": list(by_member.values())}
+        # A long group comes in several pages: send where everyone is now with each, not only hours-old points.
+        for seq, member, *point in newest:
+            if seq > cursor:
+                by_member[member]["points"].append(point)
+        plan = {"leader": plan[0], "rev": plan[1], **json.loads(plan[2])} if plan else None
+        return {"cursor": cursor, "members": list(by_member.values()), "plan": plan}
+
+    def put_plan(self, room: str, member: str, rev: int, plan: dict, now: int):
+        """Stores the group's meeting point and trail in place of the ones before, unless those are newer."""
+        with self.lock:
+            self._cleanup(now)
+            self.db.execute(
+                "insert into plans values(?,?,?,?,?) on conflict(room) do update set leader=excluded.leader, "
+                "rev=excluded.rev, data=excluded.data, updated=excluded.updated where excluded.rev >= plans.rev",
+                (room, public_id(member), rev, json.dumps(plan), now),
+            )
+            self.db.commit()
 
     def put_trail(self, tid: str, owner: str, name: str, end: tuple, km: float, data: str, now: int) -> str | None:
         """Stores a shared trail. Returns an error text, or None when stored."""
@@ -181,6 +216,10 @@ class Store:
             (old,),
         )
         self.db.execute("delete from members where updated < ?", (old,))
+        self.db.execute(
+            "delete from plans where updated <= ? and not exists (select 1 from members where members.room = plans.room)",
+            (old,),
+        )
         self.db.execute("delete from trails where created < ?", (now - TRAIL_KEEP_MS,))
         self.db.commit()
 
@@ -188,6 +227,11 @@ class Store:
 def public_id(member: str) -> str:
     """Others see this short id, never the member id itself (which lets a phone write)."""
     return hashlib.sha256(member.encode()).hexdigest()[:12]
+
+
+def room_of(key: str) -> str:
+    """The id of the group started with this leader key."""
+    return base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()[:18]).decode()
 
 
 def is_number(v) -> bool:
@@ -253,6 +297,35 @@ def clean_trail_name(name) -> str | None:
     return NAME_JUNK.sub("", name).strip() or None
 
 
+TRAIL_KEY = re.compile("[A-Za-z0-9_-]{43}")
+
+
+def between(v, low: float, high: float) -> bool:
+    # NaN and Infinity fail the comparison, and a number too long for a float cannot raise.
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high
+
+
+def clean_plan(body: dict) -> dict | None:
+    """The meeting point and trail a leader sent (either may be null), or None when anything is off."""
+    meet, trail = body.get("meet"), body.get("trail")
+    if meet is not None:
+        name = meet.get("name", "") if isinstance(meet, dict) else None
+        if not isinstance(name, str) or len(name) > 40:
+            return None
+        if not between(meet.get("lat"), -90, 90) or not between(meet.get("lon"), -180, 180):
+            return None
+        meet = {"lat": float(meet["lat"]), "lon": float(meet["lon"]), "name": NAME_JUNK.sub("", name).strip()}
+    if trail is not None:
+        name = clean_trail_name(trail.get("name")) if isinstance(trail, dict) else None
+        if name is None or not between(trail.get("km"), 0, 99999.999):
+            return None
+        tid, key = trail.get("id"), trail.get("key")
+        if not isinstance(tid, str) or not ID.fullmatch(tid) or not isinstance(key, str) or not TRAIL_KEY.fullmatch(key):
+            return None
+        trail = {"id": tid, "key": key, "name": name, "km": float(trail["km"])}
+    return {"meet": meet, "trail": trail}
+
+
 def apple_device(agent: str) -> bool:
     """True for a browser on an iPhone or iPad, by what the browser says about itself."""
     return any(word in agent for word in ("iPhone", "iPad", "iPod"))
@@ -284,14 +357,22 @@ Open the Aljarra app, tap the group button on the map, then paste this link.</p>
 </body></html>"""
 
 
-def trail_page(name: str, lat: float, lon: float, km: float) -> str:
-    """What a browser shows for a trail link: the end point only, and where to get the app."""
+def trail_page(name: str, lat: float, lon: float, km: float, apple: bool = False) -> str:
+    """What a browser shows for a trail link: the end point only, and where to get the app.
+    On an iPhone (apple) there is no Google Play: it shows how to open the link in the app instead."""
     title = html.escape(name)
     point = f"{lat:.6f},{lon:.6f}"
     store = (
         f'<a class="b dark" href="{html.escape(APP_STORE_URL)}">Aljarra on the App Store · الجرّة على App Store</a>'
         if APP_STORE_URL else ""
     )
+    if apple:
+        # location.href keeps the key after "#", which this server never sees.
+        first = """<p>لفتحها: انسخ الرابط، ثم افتح الجرّة ← الرحلات ← فتح رابط رحلة.<br>
+<bdi>To open it: copy the link, then open Aljarra → Trips → Open a trail link.</bdi></p>
+<button class="b dark" onclick="navigator.clipboard.writeText(location.href).then(()=>this.textContent='تم النسخ · Copied')">نسخ الرابط · Copy the link</button>"""
+    else:
+        first = f'<a class="b dark" href="{html.escape(PLAY_URL)}">حمّل الجرّة من Google Play · Get it on Google Play</a>'
     return f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>جرّة: {title}</title>
@@ -302,12 +383,12 @@ def trail_page(name: str, lat: float, lon: float, km: float) -> str:
 body{{margin:0;background:#f4f1ec;color:#1d1a16;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}}
 .c{{background:#fff;border-radius:18px;margin:16px auto;max-width:440px;padding:20px;box-shadow:0 2px 8px rgba(0,0,0,.08)}}
 h1{{font-size:22px;margin:0 0 6px}} h2{{font-size:18px;margin:0 0 6px}} p{{color:#666;margin:0 0 12px;line-height:1.6}}
-.b{{display:block;text-align:center;padding:14px;border-radius:26px;margin-top:10px;font-weight:700;text-decoration:none}}
+.b{{display:block;width:100%;box-sizing:border-box;text-align:center;padding:14px;border:0;border-radius:26px;margin-top:10px;font:inherit;font-weight:700;text-decoration:none}}
 .dark{{background:#1d1a16;color:#fff}} .blue{{background:#e8f0fe;color:#1a56c8}} .grey{{background:#eee;color:#222}}
 .pt{{direction:ltr;text-align:center;font-family:monospace;color:#444}}
 </style></head><body>
-<div class="c"><h1>جرّة: {title}</h1><p>الجرة كاملة تفتح في تطبيق الجرّة فقط.<br>The full trail opens only in the Aljarra app.</p>
-<a class="b dark" href="{html.escape(PLAY_URL)}">حمّل الجرّة من Google Play · Get it on Google Play</a>{store}</div>
+<div class="c"><h1>جرّة: {title}</h1><p>الجرة كاملة تفتح في تطبيق الجرّة فقط.<br><bdi>The full trail opens only in the Aljarra app.</bdi></p>
+{first}{store}</div>
 <div class="c"><h2>📍 نقطة النهاية · End point</h2><p class="pt">{point}</p>
 <a class="b blue" href="https://www.google.com/maps/search/?api=1&amp;query={point}">افتح في خرائط قوقل · Google Maps</a>
 <a class="b grey" href="https://maps.apple.com/?q={point}&amp;ll={point}">افتح في خرائط أبل · Apple Maps</a></div>
@@ -364,7 +445,8 @@ class Handler(BaseHTTPRequestHandler):
             if not row:
                 page = "<!DOCTYPE html><meta charset=utf-8><p>هذي الجرة انتهت أو أوقفها صاحبها. This trail link has ended.</p>"
                 return self._bytes(404, page.encode(), "text/html; charset=utf-8")
-            return self._bytes(200, trail_page(row[0], row[1], row[2], row[3]).encode(), "text/html; charset=utf-8")
+            apple = apple_device(self.headers.get("User-Agent") or "")
+            return self._bytes(200, trail_page(row[0], row[1], row[2], row[3], apple).encode(), "text/html; charset=utf-8")
         # Coolify strips the route path, so /.well-known/assetlinks.json may arrive here as "/".
         if parts in ([], [".well-known", "assetlinks.json"]) and ASSETLINKS:
             data = ASSETLINKS.encode()
@@ -429,6 +511,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403 if error == "taken" else 507, {"error": error})
         self._json(200, {"ok": True})
 
+    def _post_plan(self, room: str, member: str):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"error": "bad length"})
+        if length <= 0 or length > MAX_PLAN_BODY:
+            return self._json(413, {"error": "too large"})
+        try:
+            body = json.loads(self.rfile.read(length))
+        except (ValueError, RecursionError):
+            return self._json(400, {"error": "bad json"})
+        key = body.get("key") if isinstance(body, dict) else None
+        if not isinstance(key, str) or not ID.fullmatch(key) or not hmac.compare_digest(room_of(key), room):
+            return self._json(403, {"error": "not the leader"})
+        plan, rev = clean_plan(body), body.get("rev")
+        # Up to 2^53, the largest whole number every phone's JSON reader keeps exact.
+        if plan is None or type(rev) is not int or not 0 <= rev <= 2 ** 53:
+            return self._json(400, {"error": "bad plan"})
+        STORE.put_plan(room, member, rev, plan, now_ms())
+        self._json(200, {"ok": True})
+
     def _post_entitlement(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -445,6 +548,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._post_entitlement()
         if len(parts) == 3 and parts[0] == "t" and ID.match(parts[1]) and ID.match(parts[2]):
             return self._post_trail(parts[1], parts[2])
+        if len(parts) == 3 and parts[2] == "plan" and ID.match(parts[0]) and ID.match(parts[1]):
+            return self._post_plan(parts[0], parts[1])
         if len(parts) != 2 or not ID.match(parts[0]) or not ID.match(parts[1]):
             return self._json(404, {"error": "not found"})
         try:
